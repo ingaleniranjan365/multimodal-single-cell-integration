@@ -1,0 +1,7 @@
+work/
+data/sample/
+data/raw_data/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

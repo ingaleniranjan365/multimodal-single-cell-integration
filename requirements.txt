@@ -1,0 +1,4 @@
+h5py>=3.8
+hdf5plugin>=4.1
+numpy>=1.24
+pyspark>=3.5
