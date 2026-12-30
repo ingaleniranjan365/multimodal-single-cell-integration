@@ -72,11 +72,14 @@ start)
   load
   # One executor on each worker: 14 GB of Java heap holds its share of the cached blocks (the Multiome inputs are
   # about 11 GB in all), and 5 GB more is for the four Python processes that multiply them.
+  # Public addresses, because the master installs its packages from PyPI and downloads from Kaggle; since image 2.2
+  # the machines get none by default, so no internet. Keep the network's firewall closed to the internet (the default
+  # network lets anyone try SSH): gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20
   gcloud dataproc clusters create "$RUN" --region "$REGION" --project "$PROJECT" --image-version 2.2-debian12 \
     --master-machine-type "$MACHINE" --worker-machine-type "$MACHINE" --num-workers "$WORKERS" \
     --master-boot-disk-type pd-balanced --master-boot-disk-size 200 \
     --worker-boot-disk-type pd-balanced --worker-boot-disk-size 100 \
-    --max-age 4h --max-idle 30m --labels app=msci \
+    --public-ip-address --max-age 4h --max-idle 30m --labels app=msci \
     --properties "spark:spark.executor.instances=$WORKERS,spark:spark.executor.cores=4,spark:spark.executor.memory=14g,\
 spark:spark.executor.memoryOverhead=5g,spark:spark.memory.fraction=0.75,spark:spark.dynamicAllocation.enabled=false,\
 spark:spark.driver.memory=12g,spark:spark.driver.maxResultSize=4g" || { settle 0; exit 1; }
@@ -111,7 +114,7 @@ kaggle)
   ;;
 stop)
   load
-  gcloud dataproc clusters delete "$RUN" --region "$REGION" --project "$PROJECT" --quiet
+  gcloud dataproc clusters delete "$RUN" --region "$REGION" --project "$PROJECT" --quiet || echo "no cluster to delete (it deletes itself 30 minutes after its last job)"
   forget_key
   settle
   ;;
