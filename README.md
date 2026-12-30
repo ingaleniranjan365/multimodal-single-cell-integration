@@ -32,9 +32,9 @@ On a 2-core machine, both solutions score the same on the stand-in:
 
 | | Held-out day, both tasks | CITEseq | Multiome | Test, both tasks | Time |
 |---|---|---|---|---|---|
-| Spark pipeline | 0.8846 | 0.9485 | 0.7908 | 0.8844 | 2 min 9 s |
-| Standard solution (scikit-learn) | 0.8843 | 0.9485 | 0.7901 | 0.8841 | 13 s |
-| The average training cell | | 0.1563 | 0.2185 | | |
+| Spark pipeline | 0.8853 | 0.9471 | 0.7887 | 0.8824 | 1 min 53 s |
+| Standard solution (scikit-learn) | 0.8849 | 0.9471 | 0.7877 | 0.8821 | 10 s |
+| The average training cell | | 0.1509 | 0.1728 | | |
 
 Spark is slower on something this small: starting it and running many small distributed passes costs more than
 the arithmetic. It's built for data that doesn't fit one machine's memory.
@@ -116,7 +116,7 @@ gene directions, so each of the four sums the correlation needs comes from 64 nu
 
     sum(pred * real) = z . (V' real)      sum(pred^2) = z . z      sum(pred) = z . (V' 1)
 
-`fit.py` scores the model it keeps the long way too, gene by gene; on the stand-in the two agree to 9e-16.
+`fit.py` scores the model it keeps the long way too, gene by gene; on the stand-in the two agree to 3e-16.
 
 ## The standard solution, and the comparison
 
@@ -137,7 +137,7 @@ spread over every core.
   first direction of them holds 71% of everything, and it correlates 0.9995 with the sum of each row's absolute
   values. The 2023 README said Spark has no truncated SVD.
   It does: `RowMatrix.computeSVD`.
-- **The scoring shortcut is exact.** On the stand-in it matches rebuilding every gene to 9e-16.
+- **The scoring shortcut is exact.** On the stand-in it matches rebuilding every gene to 3e-16.
 - **On the full data**: pending.
 
 ## What's still open
