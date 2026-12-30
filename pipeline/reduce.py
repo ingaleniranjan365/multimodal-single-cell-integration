@@ -1,71 +1,138 @@
-"""Step 2: bring both matrices down to a few hundred columns, with Spark's own truncated SVD.
+"""Step 2: bring each matrix down to a few dozen columns, with Spark's own truncated SVD.
 
-The first version of this project wrote its own PCA, because I didn't find a truncated SVD in Spark.
-There is one: RowMatrix.computeSVD in the older mllib API. It is the right tool here, because
+For each task, the inputs of every cell, training and test, become k_in numbers per cell: the
+cell written in the k directions that hold the most of the inputs. Using the test cells' inputs
+here is allowed (they are given) and it is what the standard solution does too; no target ever
+enters this step.
 
-- the data is sparse (about 2% of the inputs are non-zero), and SVD never has to centre it, so the
-  sparsity survives: centring would turn 220,000 columns of zeros into 220,000 columns of means;
-- it finds the k directions that hold the most, instead of one direction per batch of columns, so the
-  58 numbers of the first version, which were almost the same number 58 times, become 64 that differ.
+For Multiome, the 23,418 gene targets also become k_out numbers per cell, so the model predicts
+k_out numbers instead of 23,418. Those target directions are found from the "fit" cells only,
+never from the held-out day, so the held-out score stays honest. CITEseq's 140 proteins are
+predicted as they are.
 
-Both matrices are reduced. The inputs become the features of the model, and the targets become the
-things it predicts; step 4 turns the predicted target columns back into 23,418 genes.
+The SVD is RowMatrix.computeSVD from Spark's mllib. It finds the top k directions with ARPACK:
+a few hundred passes over the data, each one a distributed multiplication, never forming the
+huge matrix A'A, and never centring the data, so the zeros stay zeros. The rows are kept in the
+JVM's memory between passes (see persist below); without that, every pass would ship the data
+from Python to the JVM again.
+
+    python pipeline/reduce.py --work work/sample --k-in 128 --k-out 64
 """
-import argparse, json, time
-from pathlib import Path
+import argparse
+import time
 
-from pyspark.ml.feature import StandardScaler
-from pyspark.mllib.linalg import Vectors as MLLibVectors
-from pyspark.mllib.linalg.distributed import RowMatrix
-from pyspark.sql import SparkSession, functions as F
+import numpy as np
+from pyspark import StorageLevel
+from pyspark.mllib.linalg import SparseVector
+from pyspark.mllib.linalg.distributed import IndexedRow, IndexedRowMatrix
+from pyspark.sql import functions as F
+from pyspark.sql.types import ArrayType, DoubleType, IntegerType, StructField, StructType
 
-from common import log, read_matrix, session, write_vectors
+from common import TASKS, log, read_json, session, write_json
+
+DENSE = StructType([StructField("row", IntegerType()), StructField("v", ArrayType(DoubleType()))])
 
 
-def fit_svd(df, k: int, label: str):
-    """The top k directions of the rows, and the rows written in them."""
-    rows = df.orderBy("row").select("features").rdd.map(lambda r: MLLibVectors.fromML(r.features))
-    mat = RowMatrix(rows.cache())
+def rows_of(spark, path, cols, keep=None):
+    """Parquet rows as Spark's sparse vectors, numbered by cell."""
+    df = spark.read.parquet(path).select("row", "idx", "val")
+    if keep is not None:
+        df = df.join(F.broadcast(keep), "row", "left_semi")
+    return df.rdd.map(lambda r: IndexedRow(r.row, SparseVector(cols, r.idx, r.val)))
+
+
+def svd(spark, rdd, k, label):
+    """The top k directions of these rows: singular values in Python, V kept in the JVM."""
+    mat = IndexedRowMatrix(rdd)
+    jrows = mat._java_matrix_wrapper._java_model.rows()
+    jrows.persist(spark._jvm.org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK())
+    n = jrows.count()                                   # the one pass from Python into the JVM
     t = time.time()
-    svd = mat.computeSVD(k, computeU=False)          # V: columns x k, s: k singular values
-    log(f"{label}: SVD with k={k} in {time.time() - t:.0f}s")
-    s = svd.s.toArray()
-    kept = float((s ** 2).sum())
-    return svd.V, s, kept
+    res = mat.computeSVD(k, computeU=False)
+    secs = time.time() - t
+    s = res.s.toArray()
+    log(f"{label}: {n:,} rows, SVD with k={k} in {secs:.0f}s")
+    return mat, jrows, res, s, round(secs, 1)
 
 
-def project(df, V):
-    """Every row times V: n x columns becomes n x k. One multiplication, nothing collected."""
-    rows = df.orderBy("row").select("features").rdd.map(lambda r: MLLibVectors.fromML(r.features))
-    out = RowMatrix(rows).multiply(V).rows.zipWithIndex().map(lambda p: (int(p[1]), p[0].toArray().tolist()))
-    return out
+def project(spark, mat, jV, parts=16):
+    """Every row times V: one distributed multiplication, keeping the cell numbers."""
+    jP = mat._java_matrix_wrapper._java_model.multiply(jV)
+    out = IndexedRowMatrix(jP).rows.map(lambda r: (int(r.index), r.vector.toArray().tolist()))
+    return spark.createDataFrame(out, DENSE).coalesce(parts)
+
+
+def sums(spark, path, keep=None):
+    df = spark.read.parquet(path).select("row", "total", "sumsq")
+    if keep is not None:
+        df = df.join(F.broadcast(keep), "row", "left_semi")
+    return df
+
+
+def first_direction_vs_size(xdf, sizes):
+    """How much the first direction is just the size of the cell's row."""
+    pairs = xdf.join(sizes, "row").select(F.col("x")[0].alias("a"), F.col("total").alias("b"))
+    return round(abs(float(pairs.select(F.corr("a", "b")).first()[0] or 0.0)), 4)   # a direction's sign is arbitrary
 
 
 def main(a):
     spark = session("reduce")
-    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+    m = f"{a.work}/matrices"
+    info = read_json(spark, f"{m}/prepare.json")
     report = {}
-    for name, k in (("train_inputs", a.k_in), ("train_targets", a.k_out)):
-        df = read_matrix(spark, f"{a.data}/{name}")
-        V, s, kept = fit_svd(df, k, name)
-        write_vectors(spark, project(df, V), f"{a.out}/{name}")
-        spark.createDataFrame([(i, float(x)) for i, x in enumerate(s)], "i int, singular double") \
-             .coalesce(1).write.mode("overwrite").parquet(f"{a.out}/{name}_singular")
-        V.toArray().astype("float32").tofile(f"{a.out}/{name}_V.f32")
-        report[name] = {"k": k, "columns": df.first().features.size,
-                        "share_of_the_first_direction": round(float(s[0] ** 2 / kept), 4)}
-        if name == "train_inputs":                   # the test cells go through the same directions
-            te = read_matrix(spark, f"{a.data}/test_inputs")
-            write_vectors(spark, project(te, V), f"{a.out}/test_inputs")
-    (out / "reduce.json").write_text(json.dumps(report, indent=2))
-    log(json.dumps(report))
+    for task in TASKS:
+        t0 = time.time()
+        cols_in = info["tasks"][task]["inputs"]
+        cells = spark.read.parquet(f"{m}/{task}/cells.parquet")
+        # inputs: training and test cells together
+        rdd = rows_of(spark, f"{m}/{task}/train_inputs", cols_in).union(rows_of(spark, f"{m}/{task}/test_inputs", cols_in))
+        mat, jrows, res, s, secs = svd(spark, rdd, a.k_in, f"{task} inputs")
+        x = project(spark, mat, res._java_model.V()).withColumnRenamed("v", "x")
+        x.write.mode("overwrite").parquet(f"{a.work}/reduced/{task}/inputs")
+        jrows.unpersist(False)
+        x = spark.read.parquet(f"{a.work}/reduced/{task}/inputs")
+        size = sums(spark, f"{m}/{task}/train_inputs").union(sums(spark, f"{m}/{task}/test_inputs"))
+        total_sq = float(size.agg(F.sum("sumsq")).first()[0])
+        r = {"inputs": {"rows": int(x.count()), "columns": cols_in, "k": a.k_in, "svd_seconds": secs,
+                        "singular_values": [round(float(v), 4) for v in s],
+                        "share_held_by_the_k_directions": round(float((s ** 2).sum() / total_sq), 4),
+                        "share_of_the_first_direction_among_them": round(float(s[0] ** 2 / (s ** 2).sum()), 4),
+                        "first_direction_vs_row_size_correlation": first_direction_vs_size(x, size)}}
+
+        # targets of the training cells
+        cols_out = info["tasks"][task]["targets"]
+        y_path = f"{m}/{task}/train_targets"
+        if task == "multi":
+            fit_rows = cells.where("part = 'fit'").select("row")
+            fmat, fj, fres, fs, fsecs = svd(spark, rows_of(spark, y_path, cols_out, fit_rows), a.k_out, f"{task} targets (fit days)")
+            V = fres.V.toArray()                                   # genes x k_out, small enough
+            spark.createDataFrame([(i, V[i].tolist()) for i in range(V.shape[0])], DENSE) \
+                 .coalesce(1).write.mode("overwrite").parquet(f"{a.work}/reduced/{task}/target_directions")
+            fj.unpersist(False)
+            all_rows = IndexedRowMatrix(rows_of(spark, y_path, cols_out))
+            y = project(spark, all_rows, fres._java_model.V()).withColumnRenamed("v", "y")
+            fit_sq = float(sums(spark, y_path, fit_rows).agg(F.sum("sumsq")).first()[0])
+            r["targets"] = {"columns": cols_out, "k": a.k_out, "svd_seconds": fsecs,
+                            "singular_values": [round(float(v), 4) for v in fs],
+                            "share_held_by_the_k_directions": round(float((fs ** 2).sum() / fit_sq), 4),
+                            "orthonormality_error": float(np.abs(V.T @ V - np.eye(V.shape[1])).max())}
+        else:
+            y = spark.read.parquet(y_path).rdd.map(
+                lambda r: (r.row, SparseVector(cols_out, r.idx, r.val).toArray().tolist()))
+            y = spark.createDataFrame(y, DENSE).withColumnRenamed("v", "y")
+            r["targets"] = {"columns": cols_out, "k": None, "note": "predicted as they are"}
+        y.join(sums(spark, y_path), "row").write.mode("overwrite").parquet(f"{a.work}/reduced/{task}/targets")
+        r["seconds"] = round(time.time() - t0, 1)
+        report[task] = r
+        log(f"{task}: inputs keep {r['inputs']['share_held_by_the_k_directions']:.1%} of the sum of squares; "
+            f"first direction vs row size r={r['inputs']['first_direction_vs_row_size_correlation']}")
+    write_json(spark, f"{a.work}/reduced/reduce.json", report)
     spark.stop()
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--data", default="work/matrices")
-    p.add_argument("--out", default="work/reduced")
+    p.add_argument("--work", default="work/full")
     p.add_argument("--k-in", type=int, default=128)
     p.add_argument("--k-out", type=int, default=64)
     main(p.parse_args())

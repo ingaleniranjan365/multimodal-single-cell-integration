@@ -1,55 +1,136 @@
-"""A small stand-in for the competition's data, so that the whole pipeline can be run and tested.
+"""A small stand-in for the competition's data, in the competition's own layout.
 
-The real files are 90 GB and need a Kaggle account. This writes HDF5 files of the same shape and
-kind, only smaller: cells whose DNA is open in some places, and gene activity that follows from it
-through a handful of hidden factors, plus noise. A model that works should find those factors back.
+The real files are 28.84 GB and come from Kaggle. This writes the same files, with the same names,
+the same HDF5 layout (pandas "fixed" format, blosc compression) and the same kinds of values, only
+smaller, so that every step, and the standard solution notebook, can be run and checked anywhere:
 
-    python pipeline/make_sample.py --cells 4000 --peaks 20000 --genes 3000
+    metadata.csv              cell_id, day, donor, cell_type, technology
+    train_cite_inputs.h5      RNA per cell (genes), sparse, non-negative
+    train_cite_targets.h5     140 surface proteins per cell, dense
+    test_cite_inputs.h5
+    train_multi_inputs.h5     open DNA per cell (peaks), very sparse, non-negative
+    train_multi_targets.h5    RNA per cell (genes), sparse, non-negative
+    test_multi_inputs.h5
+    evaluation_ids.csv        row_id, cell_id, gene_id: which predictions are scored
+    sample_submission.csv     row_id, target
+
+Cells come from hidden factors, plus noise. The factors drift a little each day, so a later day is
+harder to predict than the days a model was trained on, as in the competition. The test cells'
+real values go to _truth/, which the competition doesn't have, so that a submission can be scored.
+
+    python pipeline/make_sample.py --out data/sample
 """
 import argparse
 from pathlib import Path
 
-import h5py
 import numpy as np
+import pandas as pd
+
+DONORS = (101, 102, 103, 104)          # the last one appears only in the test set
+CELL_TYPES = ("HSC", "EryP", "NeuP", "MasP", "MkP", "BP", "MoP")
 
 
-def write(path: str, name: str, m: np.ndarray, first: int) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(path, "w") as f:
-        g = f.create_group(name)
-        g.create_dataset("block0_values", data=m.astype("float32"), compression="gzip", compression_opts=1)
-        g.create_dataset("axis1", data=np.array([f"cell_{first + i}".encode() for i in range(len(m))]))
+def cell_ids(rng, n):
+    return [f"{x:012x}" for x in rng.integers(0, 2 ** 48, n)]
+
+
+def to_hdf(path: Path, key: str, values: np.ndarray, rows, cols, col_name: str):
+    df = pd.DataFrame(values.astype("float32"), index=pd.Index(rows, name="cell_id"),
+                      columns=pd.Index(cols, name=col_name))
+    df.to_hdf(path, key=key, mode="w", format="fixed", complib="blosc", complevel=1)
+
+
+def cells_for(rng, days_donors, per_group):
+    out = []
+    for day, donor in days_donors:
+        for _ in range(per_group):
+            out.append((day, donor, CELL_TYPES[rng.integers(len(CELL_TYPES))]))
+    return out
+
+
+def simulate(rng, cells, k, n_in, n_out, fill_in, fill_out, noise, drift, dense_out):
+    """Inputs and targets that share k hidden factors. Later days drift along one direction."""
+    n = len(cells)
+    days = np.array([c[0] for c in cells], dtype=float)
+    donors = np.array([DONORS.index(c[1]) for c in cells])
+    h = rng.standard_normal((n, k))
+    shift = rng.standard_normal(k); shift /= np.linalg.norm(shift)
+    h += np.outer((days - 2) * drift, shift)                       # the day effect
+    h += rng.standard_normal((len(DONORS), k))[donors] * 0.3        # a donor effect
+    a = rng.standard_normal((k, n_in)) * rng.random((k, n_in))
+    b = rng.standard_normal((k, n_out))
+    x = h @ a + rng.standard_normal((n, n_in)) * noise
+    cut = np.quantile(x, 1 - fill_in, axis=1, keepdims=True)
+    x = np.where(x > cut, np.log1p(np.maximum(x - cut, 0) + 1.0), 0.0)            # sparse, non-negative
+    y = h @ b + rng.standard_normal((n, n_out)) * noise
+    if not dense_out:
+        cut = np.quantile(y, 1 - fill_out, axis=1, keepdims=True)
+        y = np.where(y > cut, np.log1p(np.maximum(y - cut, 0) + 1.0), 0.0)
+    return x.astype("float32"), y.astype("float32")
 
 
 def main(a):
     rng = np.random.default_rng(a.seed)
-    n, k = a.cells + a.test_cells, a.factors
-    hidden = rng.standard_normal((n, k))                                  # the state of each cell
-    peak_w = rng.standard_normal((k, a.peaks)) * rng.random((k, a.peaks))
-    gene_w = rng.standard_normal((k, a.genes))
+    out = Path(a.out); (out / "_truth").mkdir(parents=True, exist_ok=True)
+    meta, evals, truth = [], [], []
 
-    open_dna = hidden @ peak_w + rng.standard_normal((n, a.peaks)) * a.noise
-    cut = np.quantile(open_dna, 1 - a.filled)
-    open_dna = np.where(open_dna > cut, np.log1p(np.abs(open_dna)), 0.0)  # sparse and non-negative
-    genes = np.log1p(np.abs(hidden @ gene_w + rng.standard_normal((n, a.genes)) * a.noise))
+    plans = {
+        # task: (train groups, test groups, inputs, targets, filled share in, out, dense targets)
+        "cite": ([(d, o) for d in (2, 3, 4) for o in DONORS[:3]],
+                 [(7, o) for o in DONORS] + [(d, DONORS[3]) for d in (2, 3, 4)],
+                 a.cite_genes, 140, 0.25, 1.0, True),
+        "multi": ([(d, o) for d in (2, 3, 4, 7) for o in DONORS[:3]],
+                  [(10, o) for o in DONORS] + [(d, DONORS[3]) for d in (2, 3, 4, 7)],
+                  a.peaks, a.multi_genes, 0.03, 0.3, False),
+    }
+    for task, (train_g, test_g, n_in, n_out, f_in, f_out, dense) in plans.items():
+        cells = cells_for(rng, train_g, a.per_group) + cells_for(rng, test_g, a.per_group)
+        n_train = len(train_g) * a.per_group
+        x, y = simulate(rng, cells, a.factors, n_in, n_out, f_in, f_out, a.noise, a.drift, dense)
+        ids = cell_ids(rng, len(cells))
+        tech = "citeseq" if task == "cite" else "multiome"
+        meta += [(i, c[0], c[1], c[2], tech) for i, c in zip(ids, cells)]
+        if task == "cite":
+            in_cols = [f"ENSG{10_000_000_000 + j:011d}_G{j}" for j in range(n_in)]
+            out_cols = [f"CD{j + 1}" for j in range(n_out)]
+        else:
+            in_cols = [f"chr{1 + j % 22}:{1000 + 600 * j}-{1500 + 600 * j}" for j in range(n_in)]
+            out_cols = [f"ENSG{20_000_000_000 + j:011d}" for j in range(n_out)]
+        to_hdf(out / f"train_{task}_inputs.h5", f"train_{task}_inputs", x[:n_train], ids[:n_train], in_cols, "gene_id")
+        to_hdf(out / f"train_{task}_targets.h5", f"train_{task}_targets", y[:n_train], ids[:n_train], out_cols, "gene_id")
+        to_hdf(out / f"test_{task}_inputs.h5", f"test_{task}_inputs", x[n_train:], ids[n_train:], in_cols, "gene_id")
+        # Which test predictions are scored: every protein of every CITEseq test cell; for
+        # Multiome, a random part of the test cells and of their genes.
+        for i in range(n_train, len(cells)):
+            if task == "cite":
+                genes = np.arange(n_out)
+            else:
+                if rng.random() > 0.6:
+                    continue
+                genes = np.sort(rng.choice(n_out, int(n_out * 0.3), replace=False))
+            evals += [(ids[i], out_cols[g]) for g in genes]
+            truth.append(y[i, genes])
+        print(f"{task}: {n_train} train and {len(cells) - n_train} test cells, {n_in} inputs "
+              f"({(x > 0).mean():.1%} filled), {n_out} targets")
 
-    write(f"{a.out}/train_multi_inputs.h5", "train_multi_inputs", open_dna[:a.cells], 0)
-    write(f"{a.out}/train_multi_targets.h5", "train_multi_targets", genes[:a.cells], 0)
-    write(f"{a.out}/test_multi_inputs.h5", "test_multi_inputs", open_dna[a.cells:], a.cells)
-    np.save(f"{a.out}/test_truth.npy", genes[a.cells:].astype("float32"))
-    print(f"{a.cells} train and {a.test_cells} test cells, {a.peaks} peaks, {a.genes} genes, "
-          f"{(open_dna > 0).mean():.1%} of the input values filled, {k} hidden factors")
+    pd.DataFrame(meta, columns=["cell_id", "day", "donor", "cell_type", "technology"]).to_csv(out / "metadata.csv", index=False)
+    ev = pd.DataFrame(evals, columns=["cell_id", "gene_id"])
+    ev.insert(0, "row_id", np.arange(len(ev)))
+    ev.to_csv(out / "evaluation_ids.csv", index=False)
+    pd.DataFrame({"row_id": ev.row_id, "target": 0.0}).to_csv(out / "sample_submission.csv", index=False)
+    np.save(out / "_truth" / "evaluation_truth.npy", np.concatenate(truth).astype("float32"))
+    print(f"{len(ev):,} scored predictions; the real values are in {out / '_truth'}")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--cells", type=int, default=4000)
-    p.add_argument("--test-cells", type=int, default=1000)
-    p.add_argument("--peaks", type=int, default=20000)
-    p.add_argument("--genes", type=int, default=3000)
-    p.add_argument("--factors", type=int, default=40)
-    p.add_argument("--filled", type=float, default=0.03)
-    p.add_argument("--noise", type=float, default=1.5)
-    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default="data/sample")
+    p.add_argument("--per-group", type=int, default=250, help="cells per day and donor")
+    p.add_argument("--cite-genes", type=int, default=2000)
+    p.add_argument("--peaks", type=int, default=20000)
+    p.add_argument("--multi-genes", type=int, default=3000)
+    p.add_argument("--factors", type=int, default=24)
+    p.add_argument("--noise", type=float, default=1.5)
+    p.add_argument("--drift", type=float, default=0.25)
+    p.add_argument("--seed", type=int, default=0)
     main(p.parse_args())

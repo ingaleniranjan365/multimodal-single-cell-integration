@@ -1,43 +1,43 @@
 #!/usr/bin/env bash
-# The whole pipeline on a Google Cloud cluster, for the full 90 GB.
+# The Spark steps on a Google Cloud Dataproc cluster: the way to scale out past one machine.
+# Not run yet: the full data was run on one Kaggle machine instead (see the README). Kept so the same steps can
+# run on a cluster unchanged.
 #
-# A laptop can do it, but the SVD over 228,942 columns is the slow part and wants cores. Four workers
-# of 8 cores finish the lot in about an hour, which is roughly $2 of machine time plus storage.
+#   PROJECT=my-project BUCKET=my-bucket ./dataproc.sh create   a cluster that deletes itself (4 h at most, 30 min idle)
+#   ./dataproc.sh upload    the code; the parquet from prepare.py must already be in gs://BUCKET/work/matrices
+#   ./dataproc.sh run       reduce, fit, submit; the submission lands in gs://BUCKET/work/submission.csv.gz
+#   ./dataproc.sh delete    the cluster, now
 #
-#   ./dataproc.sh create     the cluster (delete it when the run is done, it costs by the minute)
-#   ./dataproc.sh upload     the HDF5 files and this code to your bucket
-#   ./dataproc.sh run        prepare, reduce, train, predict
-#   ./dataproc.sh delete     the cluster
+# prepare.py reads HDF5, which needs a local disk, so it runs on one machine first:
+#   python pipeline/prepare.py --raw data/raw_data --out work/full/matrices && gcloud storage cp -r work/full/matrices gs://BUCKET/work/
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${PROJECT:?set PROJECT to your Google Cloud project}"
 : "${BUCKET:?set BUCKET to a bucket you own, without gs://}"
-REGION=${REGION:-asia-south1}
+REGION=${REGION:-us-central1}
 CLUSTER=${CLUSTER:-msci}
-WORKERS=${WORKERS:-4}
-SUBMIT="gcloud dataproc jobs submit pyspark --cluster=$CLUSTER --region=$REGION --project=$PROJECT --py-files=gs://$BUCKET/code/common.py"
+WORKERS=${WORKERS:-2}
+SPOT=${SPOT:-0}            # extra spot workers: cheaper, can be taken back by Google, Spark redoes their tasks
+W=gs://$BUCKET/work
+submit() {
+  gcloud dataproc jobs submit pyspark "gs://$BUCKET/code/$1" --cluster="$CLUSTER" --region="$REGION" --project="$PROJECT" \
+    --py-files="gs://$BUCKET/code/common.py" --properties=spark.driver.memory=12g,spark.driver.maxResultSize=4g -- "${@:2}"
+}
 
 case "${1:-}" in
 create)
-  gcloud dataproc clusters create "$CLUSTER" --region="$REGION" --project="$PROJECT" \
-    --master-machine-type=n2-standard-4 --worker-machine-type=n2-standard-8 --num-workers="$WORKERS" \
-    --image-version=2.2-debian12 --max-idle=30m \
-    --metadata='PIP_PACKAGES=h5py hdf5plugin' \
-    --initialization-actions=gs://goog-dataproc-initialization-actions-"$REGION"/python/pip-install.sh
+  gcloud dataproc clusters create "$CLUSTER" --region="$REGION" --project="$PROJECT" --image-version=2.2-debian12 \
+    --master-machine-type=e2-standard-8 --worker-machine-type=e2-standard-8 --num-workers="$WORKERS" \
+    --num-secondary-workers="$SPOT" --secondary-worker-type=spot \
+    --master-boot-disk-size=100 --worker-boot-disk-size=200 --max-age=4h --max-idle=30m --labels=app=msci
   ;;
-upload)
-  gsutil -m cp pipeline/*.py "gs://$BUCKET/code/"
-  gsutil -m cp data/raw_data/*.h5 "gs://$BUCKET/data/"   # about 90 GB, so do this once
-  ;;
+upload) gcloud storage cp pipeline/*.py "gs://$BUCKET/code/" ;;
 run)
-  D=gs://$BUCKET/data; W=gs://$BUCKET/work
-  $SUBMIT "gs://$BUCKET/code/prepare.py" -- --train-inputs "$D/train_multi_inputs.h5" \
-     --train-targets "$D/train_multi_targets.h5" --test-inputs "$D/test_multi_inputs.h5" --out "$W/matrices"
-  $SUBMIT "gs://$BUCKET/code/reduce.py" -- --data "$W/matrices" --out "$W/reduced" --k-in "${K_IN:-128}" --k-out "${K_OUT:-64}"
-  $SUBMIT "gs://$BUCKET/code/train.py" -- --reduced "$W/reduced" --out "$W/model"
-  $SUBMIT "gs://$BUCKET/code/predict.py" -- --reduced "$W/reduced" --model "$W/model" --out "$W/model"
-  gsutil cat "$W/model/score.json"
+  submit reduce.py --work "$W" --k-in "${K_IN:-128}" --k-out "${K_OUT:-64}"
+  submit fit.py --work "$W"
+  submit submit.py --work "$W" --out "$W/submission.csv.gz"
+  gcloud storage cat "$W/model/fit.json" | head -c 2000
   ;;
 delete) gcloud dataproc clusters delete "$CLUSTER" --region="$REGION" --project="$PROJECT" --quiet ;;
-*) sed -n 2,9p "$0"; exit 1 ;;
+*) sed -n 2,13p "$0"; exit 1 ;;
 esac
