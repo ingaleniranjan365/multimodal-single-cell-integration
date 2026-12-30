@@ -61,15 +61,25 @@ held out:
 | | Held-out day, both tasks | CITEseq | Multiome | Kaggle, private | Kaggle, public | Time | Peak memory |
 |---|---|---|---|---|---|---|---|
 | Standard solution (scikit-learn) | 0.8071 | 0.8781 | 0.6009 | 0.7480 | 0.8022 | 1 h 28 min | 19.2 GB |
-| Spark pipeline | still running | | | | | | |
+| Spark pipeline | 0.8079 | 0.8790 | 0.6016 | 0.7497 | 0.8030 | 3 h 39 min | not recorded |
 | The average training cell | | 0.7776 | 0.5685 | | | | |
 
-The Kaggle columns are late submissions, scored by Kaggle after the deadline (private 0.747970, public 0.802153). The two use
-different test cells; the private score is the one that ranked the competition.
+The two solutions score the same, within 0.002 everywhere. The Spark pipeline takes 2.5 times as long on one machine, most of
+it in one SVD (below).
+
+The Kaggle columns are late submissions, scored by Kaggle after the deadline: the standard solution 0.747970 private and
+0.802153 public, the Spark pipeline 0.749749 private and 0.802975 public. The two use different test cells; the private score
+is the one that ranked the competition.
+
+The Spark row is version 2 of the Spark notebook, which ran commit
+[`6a090cb`](https://github.com/ingaleniranjan365/multimodal-single-cell-integration/commit/6a090cb) with Spark's own SVD
+(ARPACK). The branch's current code uses the randomized SVD instead, and hasn't finished on all of the data yet: see
+[What's still open](#whats-still-open).
 
 The standard solution chose 128 input directions and lambda 100,000 for CITEseq, and 64 input directions, 64 gene directions
 and lambda 100 for Multiome. On the days it was fitted on it scores 0.8964 and 0.6778, so the held-out day costs it about 0.02
-on CITEseq and 0.08 on Multiome.
+on CITEseq and 0.08 on Multiome. The Spark pipeline chose the same for CITEseq, and 128 input directions, 64 gene directions and
+lambda 100 for Multiome; on its fitted days it scores 0.8971 and 0.6787.
 
 ## How it works
 
@@ -96,8 +106,10 @@ proteins are predicted as they are.
 - Using the test cells' inputs here is allowed (they're given) and the standard solution does the same. No target
   ever enters this step.
 - It started with Spark's own `RowMatrix.computeSVD`. That runs ARPACK until the directions are accurate to 1e-10,
-  and nothing outside it can loosen that. It took 959 s on the CITEseq inputs, but on the Multiome inputs it hadn't
-  finished after more than two hours on the 4-core Kaggle machine. Directions for a ridge fit don't need ten digits.
+  and nothing outside it can loosen that. On the 4-core Kaggle machine it took 959 s on the CITEseq inputs and 7,462 s on
+  the Multiome inputs, and that run (commit `6a090cb`) is the one in the results. Directions for a ridge fit don't need ten
+  digits, so the code moved to the randomized SVD. On Kaggle it took 686 s on the CITEseq inputs, against ARPACK's 959 s,
+  but it didn't finish the Multiome inputs: see [What's still open](#whats-still-open).
 
 **3. fit.py: one ridge fit for every target at once.** The 2023 version fitted one regression per gene: about a
 minute each, for 23,418 genes. Fitting many targets on the same inputs has a closed form that does the work once:
@@ -143,18 +155,23 @@ gene directions, so each of the four sums the correlation needs comes from 64 nu
 [`notebooks/standard-solution.ipynb`](notebooks/standard-solution.ipynb) is the approach most public notebooks
 started from: scikit-learn's `TruncatedSVD` and `Ridge`, following AmbrosM's public notebooks. It uses the same split, the
 same score (the same code as `pipeline/common.py`, which a test checks), the same numbers of directions and the same lambdas.
-Both use the same randomized SVD. What differs is the engine: one Python process with scikit-learn, against Spark
-spreading every pass over the cores.
+The engines differ: one Python process with scikit-learn, against Spark spreading every pass over the cores. So do the
+SVDs in the results: the standard solution uses scikit-learn's randomized SVD, and the Spark run (commit `6a090cb`) used
+Spark's own SVD, ARPACK. The branch's current code uses the same randomized SVD as the standard solution.
 
-Measured on the full data so far:
+Measured on the full data:
 
 | Step | Standard solution | Spark pipeline |
 |---|---|---|
-| Reading the files | slices into scipy sparse matrices, inside each task's step | 837 s: sparse parquet, 3 processes (Multiome inputs: 3.63 GB of parquet, 2.5% filled) |
+| Reading the files | slices into scipy sparse matrices, inside each task's step | 903 s: sparse parquet, 3 processes (Multiome inputs: 3.63 GB of parquet, 2.5% filled) |
 | CITEseq inputs, SVD with 128 directions | 466 s (randomized) | 959 s (ARPACK) |
-| Multiome inputs, SVD with 128 directions | 1,680 s (randomized) | still running |
-| Multiome genes, SVD with 64 directions | 157 s | still running |
-| Whole notebook | 5,257 s, peak 19.2 GB | still running |
+| Multiome inputs, SVD with 128 directions | 1,680 s (randomized) | 7,462 s (ARPACK) |
+| Multiome genes, SVD with 64 directions | 157 s | 205 s (ARPACK) |
+| Whole notebook | 5,257 s, peak 19.2 GB | 13,129 s |
+
+Of the Spark run's 13,129 s, preparing the files took 903 s, the SVD step 11,549 s (8,626 s of it in the three SVDs), the
+ridge fits 236 s and writing the submission 362 s. The submission has 65,744,180 rows, 1,094 MB. The ARPACK SVD of the
+Multiome inputs alone is more than half of the run.
 
 In Spark's SVD, the 128 CITEseq directions keep 71.4% of the inputs' sum of squares, and the first of them correlates 0.98 with
 the size of each cell's row.
@@ -169,12 +186,22 @@ the size of each cell's row.
   values. The 2023 README said Spark has no truncated SVD.
   It does: `RowMatrix.computeSVD`.
 - **The scoring shortcut is exact.** On the stand-in it matches rebuilding every gene to 3e-16.
+- **Spark on one machine scores the same as the standard solution.** 0.7497 against 0.7480 on Kaggle's private test, and
+  0.8079 against 0.8071 on the held-out day, with the same split and the same score. It took 3 h 39 min against 1 h 28 min,
+  more than half of it in ARPACK's SVD of the Multiome inputs.
 - **The later day costs Multiome most.** Fitted days against the held-out day: 0.8964 against 0.8781 for CITEseq, 0.6778 against
-  0.6009 for Multiome. On Kaggle's private test the standard solution scores 0.7480 overall.
+  0.6009 for Multiome, for the standard solution; 0.8971 against 0.8790 and 0.6787 against 0.6016 for the Spark pipeline.
 - **A linear step on SVD directions beats the average cell, but not by much on Multiome:** by 0.10 on CITEseq and 0.03 on Multiome.
 
 ## What's still open
 
+- **The randomized SVD on all of the data.** The branch's current code (commit
+  [`a95dd14`](https://github.com/ingaleniranjan365/multimodal-single-cell-integration/commit/a95dd14)) ran on Kaggle as
+  version 3 of the Spark notebook. It finished the CITEseq inputs in 686 s, then Spark's Java process died at 4,066 s,
+  during the Multiome inputs (`Py4JNetworkError: Answer from Java side is empty`). There was no out-of-memory message,
+  but it most likely ran out of memory: a 20 GB Spark heap, plus about 0.93 billion non-zero inputs held as blocks in
+  three Python processes, on a 34 GB machine. Less memory for Spark, or smaller blocks, should let it finish. Until it
+  does, the Spark numbers here come from commit `6a090cb` and its ARPACK SVD.
 - **The day gap.** The test cells are from a later day than any training cell, and nothing here models time.
   The held-out day shows how much that costs; it doesn't fix it.
 - **One linear step.** Ridge on SVD directions is the honest baseline. The leading entries put non-linear models
