@@ -8,6 +8,7 @@ tasks, and per task.
     python pipeline/score_submission.py --data data/sample --submission work/sample/submission.csv.gz
 """
 import argparse
+import glob
 import json
 
 import numpy as np
@@ -32,7 +33,8 @@ def main(a):
     assert len(sub) == len(ev) and (sub.row_id.values == ev.row_id.values).all(), "the submission's rows don't match evaluation_ids"
     assert sub.target.notna().all(), "the submission has empty predictions"
     per_cell = score(ev, sub.target.values.astype(float), real.astype(float))
-    tech = pd.read_csv(f"{a.data}/metadata.csv").set_index("cell_id").technology
+    meta = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(f"{a.data}/metadata*.csv"))]).drop_duplicates("cell_id")
+    tech = meta.set_index("cell_id").technology
     by = per_cell.groupby(tech.reindex(per_cell.index).values).mean()
     out = {"score": round(float(per_cell.mean()), 5), "cells": int(len(per_cell)),
            "cite": round(float(by.get("citeseq", np.nan)), 5), "multi": round(float(by.get("multiome", np.nan)), 5)}

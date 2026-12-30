@@ -56,11 +56,11 @@ NEED = float(os.environ.get("MSCI_MIN_DISK_GB", 30))
 assert disk > NEED, f"only {disk:.0f} GB free; the parquet and Spark's scratch files need about {NEED:.0f} GB"
 
 # %%
-try:
-    import pyspark  # noqa: F401
-    import hdf5plugin  # noqa: F401
-except ImportError:
-    sh("pip install -q pyspark==3.5.3 hdf5plugin h5py")
+import importlib.util
+
+missing = [p for p in ("pyspark", "h5py", "hdf5plugin") if importlib.util.find_spec(p) is None]
+if missing:                                   # Kaggle has PySpark already; this only adds what's missing
+    sh("pip install -q " + " ".join(missing))
 import pyspark
 print("pyspark", pyspark.__version__)
 

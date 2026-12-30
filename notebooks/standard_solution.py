@@ -104,15 +104,18 @@ def per_cell_pearson_from_directions(z, y_dirs, y_sum, y_sumsq, col_sums, n_gene
 LAMBDAS = [10.0 ** e for e in range(-2, 9)]   # 0.01 ... 100,000,000; widened if the best is at an edge
 
 # %%
-def read_h5(path, sparse=True, chunk_bytes=1_000_000_000):
-    """A competition HDF5 file, in slices of rows; kept sparse unless asked otherwise."""
+def read_h5(path, sparse=True, columns=None, chunk_bytes=1_000_000_000):
+    """A competition HDF5 file, in slices of rows; kept sparse unless asked otherwise.
+    With columns given, a file that lists its columns differently is matched to them by name."""
     with tables.open_file(path, "r") as f:
         node = f.list_nodes("/")[0]
         rows, cols = node.block0_values.shape
     step = int(max(64, min(2000, chunk_bytes // (4 * cols))))
-    parts, ids, columns = [], [], None
+    parts, ids = [], []
     for start in range(0, rows, step):
         df = pd.read_hdf(path, start=start, stop=min(start + step, rows))
+        if columns is not None and list(df.columns) != columns:
+            df = df.reindex(columns=columns, fill_value=0.0)
         columns = list(df.columns) if columns is None else columns
         ids += list(df.index)
         v = df.values.astype(np.float32, copy=False)
@@ -150,7 +153,7 @@ def run_task(task):
     X_tr, tr_ids, in_cols = read_h5(f"{DATA}/train_{task}_inputs.h5")
     X_te, te_ids, seen = [], [], set(tr_ids)
     for f in sorted(glob.glob(f"{DATA}/test_{task}_inputs*.h5")):
-        m, ids, _ = read_h5(f)
+        m, ids, _ = read_h5(f, columns=in_cols)
         keep = np.array([i not in seen for i in ids])
         seen.update(ids)
         X_te.append(m[keep]); te_ids += [i for i, k in zip(ids, keep) if k]

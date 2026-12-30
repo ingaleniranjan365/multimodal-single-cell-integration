@@ -49,13 +49,18 @@ def describe(path: Path):
 
 def convert(job) -> dict:
     """One slice of rows: dense HDF5 in, sparse parquet out."""
-    path, key, start, stop, keep, first_row, out = job
+    path, key, start, stop, keep, first_row, out, remap = job
     with h5py.File(path, "r") as f:
         v = f[key]["block0_values"][start:stop]
     if keep is not None:
         v = v[keep]
     r, c = np.nonzero(v)
     vals = v[r, c].astype(np.float32)
+    if remap is not None:                     # a file whose columns differ: move each value to its training column
+        found = remap[c] >= 0
+        r, c, vals = r[found], remap[c[found]], vals[found]
+        order = np.lexsort((c, r))
+        r, c, vals = r[order], c[order], vals[order]
     n = v.shape[0]
     offsets = np.zeros(n + 1, dtype=np.int32)
     np.cumsum(np.bincount(r, minlength=n), out=offsets[1:])
@@ -71,7 +76,7 @@ def convert(job) -> dict:
     return {"rows": int(n), "nonzero": int(len(vals)), "bytes": os.path.getsize(out)}
 
 
-def slices(path: Path, key: str, shape, first_row: int, out_dir: Path, keep_mask=None):
+def slices(path: Path, key: str, shape, first_row: int, out_dir: Path, keep_mask=None, remap=None):
     """Jobs for one HDF5 file, and the row numbers they write."""
     rows, cols = shape
     step = int(max(64, min(MAX_SLICE_ROWS, MAX_SLICE_BYTES // (4 * cols))))
@@ -82,7 +87,7 @@ def slices(path: Path, key: str, shape, first_row: int, out_dir: Path, keep_mask
         keep = None if keep_mask is None else keep_mask[start:stop]
         n = stop - start if keep is None else int(keep.sum())
         if n:
-            jobs.append((str(path), key, start, stop, keep, row, str(out_dir / f"{path.stem}-{start:07d}.parquet")))
+            jobs.append((str(path), key, start, stop, keep, row, str(out_dir / f"{path.stem}-{start:07d}.parquet"), remap))
         row += n
     return jobs, row
 
@@ -140,16 +145,25 @@ def main(a):
         jobs += j
         j, _ = slices(raw / f"train_{task}_targets.h5", y_key, y_shape, 0, out / task / "train_targets")
         jobs += j
-        # test cells: the main file, then any extra test file of the same task, without repeats
-        seen, test_ids = set(tr_ids), []
+        # test cells: the main file, then any extra test file of the same task, without repeats. An extra
+        # file may list its columns differently; they are matched to the training columns by name.
+        seen, test_ids, extra = set(tr_ids), [], {}
+        pos = {c: j for j, c in enumerate(in_cols)}
         for f in sorted(raw.glob(f"test_{task}_inputs*.h5")):
             key, shape, ids, cols = describe(f)
-            assert cols == in_cols, f"{f.name}: columns differ from the training inputs"
+            remap = None
+            if cols != in_cols:
+                remap = np.array([pos.get(c, -1) for c in cols], dtype=np.int64)
             keep = np.array([i not in seen for i in ids])
             seen.update(ids)
-            j, nxt = slices(f, key, shape, nxt, out / task / "test_inputs", keep if not keep.all() else None)
+            j, nxt = slices(f, key, shape, nxt, out / task / "test_inputs", keep if not keep.all() else None, remap)
             jobs += j
             test_ids += [i for i, k in zip(ids, keep) if k]
+            if f.name != f"test_{task}_inputs.h5":
+                extra[f.name] = {"cells": len(ids), "new_cells": int(keep.sum()), "columns": len(cols),
+                                 "columns_matched_to_training": len(cols) if remap is None else int((remap >= 0).sum())}
+                log(f"{f.name}: {len(ids):,} cells, {len(cols):,} columns, "
+                    f"{extra[f.name]['columns_matched_to_training']:,} of them in the training inputs")
         days = [meta[c][0] for c in tr_ids]
         held = held_out_day(days)
         parts = ["held" if d == held else "fit" for d in days] + ["test"] * len(test_ids)
@@ -169,7 +183,7 @@ def main(a):
         for d, p in zip(cells["day"].to_pylist(), parts):
             by_day.setdefault(f"{p} day {d}", 0)
             by_day[f"{p} day {d}"] += 1
-        plans[task] = {"train_cells": len(tr_ids), "test_cells": len(test_ids), "inputs": len(in_cols),
+        plans[task] = {"train_cells": len(tr_ids), "test_cells": len(test_ids), "extra_test_files": extra, "inputs": len(in_cols),
                        "targets": len(out_cols), "training_days": sorted(set(days)), "held_out_day": held,
                        "cells_by_part_and_day": dict(sorted(by_day.items())), "cells_without_metadata": missing}
         log(f"{task}: {len(tr_ids):,} train and {len(test_ids):,} test cells, {len(in_cols):,} inputs, "

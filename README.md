@@ -140,6 +140,15 @@ spread over every core.
 - **The scoring shortcut is exact.** On the stand-in it matches rebuilding every gene to 9e-16.
 - **On the full data**: pending.
 
+## What's still open
+
+- **The day gap.** The test cells are from a later day than any training cell, and nothing here models time.
+  The held-out day shows how much that costs; it doesn't fix it.
+- **One linear step.** Ridge on SVD directions is the honest baseline. The leading entries put non-linear models
+  on top of features like these; they would fit into `fit.py` as another model to try on the held-out day.
+- **Donors.** `metadata.csv` says which donor each cell came from. Nothing uses it yet, beyond reporting the
+  held-out score per donor.
+
 ## Where it runs, and what it costs
 
 | | Machine | Cost |
