@@ -1,6 +1,6 @@
 # multimodal-single-cell-integration
 
-![The pipeline: the competition's files become sparse rows, Spark's truncated SVD brings them down to 128 numbers per cell, one ridge fit covers every target, and the submission has only the rows the competition scores](docs/pipeline.svg)
+![The pipeline: the competition's files become sparse rows, a truncated SVD on Spark brings them down to 128 numbers per cell, one ridge fit covers every target, and the submission has only the rows the competition scores](docs/pipeline.svg)
 
 **A Spark pipeline for a Kaggle single-cell competition, run on all of the data.** Every cell in the body carries
 the same DNA; what differs is which parts of it are open and which genes are active. The
@@ -32,7 +32,7 @@ On a 2-core machine, both solutions score the same on the stand-in:
 
 | | Held-out day, both tasks | CITEseq | Multiome | Test, both tasks | Time |
 |---|---|---|---|---|---|
-| Spark pipeline | 0.8853 | 0.9471 | 0.7887 | 0.8824 | 1 min 53 s |
+| Spark pipeline | 0.8849 | 0.9470 | 0.7876 | 0.8819 | 1 min 53 s |
 | Standard solution (scikit-learn) | 0.8849 | 0.9471 | 0.7877 | 0.8821 | 10 s |
 | The average training cell | | 0.1509 | 0.1728 | | |
 
@@ -79,19 +79,25 @@ that keeps only its non-zero values (their column numbers and values) in parquet
 rows, several at a time in separate processes. No Spark here: it's reading and writing on one machine. It also
 writes, per task, each cell's day, donor and part (fit, held-out or test), and the task of every scored row.
 
-**2. reduce.py: Spark's truncated SVD.** Each task's inputs, training and test cells together, become 128 numbers
+**2. reduce.py: a randomized truncated SVD, spread over Spark.** Each task's inputs, training and test cells together, become 128 numbers
 per cell: the cell written in the 128 directions that hold the most of the inputs. For Multiome the 23,418 genes
 also become 64 numbers per cell, found from the training days only, so the held-out day stays honest. CITEseq's
 proteins are predicted as they are.
 
-- It uses `RowMatrix.computeSVD` from Spark's mllib. It finds the top directions with ARPACK: a few hundred passes
-  over the data, each one a distributed multiplication, without ever forming the huge matrix A'A.
+- It's the randomized SVD that scikit-learn's `TruncatedSVD` uses, with the same settings. It starts from 138
+  random directions (128 plus 10 spare). Five times, it multiplies the data by them and back, and makes them
+  orthonormal each time; every round turns them further toward the directions that hold the most. Two more passes
+  give a matrix small enough (columns by 138) for an ordinary SVD on one machine. That's 12 passes over the data,
+  whatever its size.
 - SVD doesn't centre the data, so the zeros stay zeros. Centring would turn 228,942 columns of mostly zeros into
   228,942 columns of means.
-- The rows are kept in the JVM's memory between passes. Without that, every pass would ship all the data from
-  Python to the JVM again.
+- Spark keeps the rows in memory between passes, as blocks of 4,000 cells, and each core multiplies its own
+  blocks with scipy. The small matrices, 138 numbers per cell or per column, stay on the driver.
 - Using the test cells' inputs here is allowed (they're given) and the standard solution does the same. No target
   ever enters this step.
+- It started with Spark's own `RowMatrix.computeSVD`. That runs ARPACK until the directions are accurate to 1e-10,
+  and nothing outside it can loosen that. It took 959 s on the CITEseq inputs, but on the Multiome inputs it hadn't
+  finished after more than two hours on the 4-core Kaggle machine. Directions for a ridge fit don't need ten digits.
 
 **3. fit.py: one ridge fit for every target at once.** The 2023 version fitted one regression per gene: about a
 minute each, for 23,418 genes. Fitting many targets on the same inputs has a closed form that does the work once:
@@ -137,8 +143,8 @@ gene directions, so each of the four sums the correlation needs comes from 64 nu
 [`notebooks/standard-solution.ipynb`](notebooks/standard-solution.ipynb) is the approach most public notebooks
 started from: scikit-learn's `TruncatedSVD` and `Ridge`, following AmbrosM's public notebooks. It uses the same split, the
 same score (the same code as `pipeline/common.py`, which a test checks), the same numbers of directions and the same lambdas.
-What differs is the engine: one Python process with scikit-learn's randomized SVD, against Spark's ARPACK-based SVD
-spread over every core.
+Both use the same randomized SVD. What differs is the engine: one Python process with scikit-learn, against Spark
+spreading every pass over the cores.
 
 Measured on the full data so far:
 
@@ -192,7 +198,7 @@ idle). It hasn't been needed: the full data fits one Kaggle machine.
 | File | What it is |
 |---|---|
 | `pipeline/prepare.py` | the competition's HDF5 and CSV to sparse parquet, in slices, in parallel |
-| `pipeline/reduce.py` | Spark's truncated SVD of the inputs, and of the Multiome genes |
+| `pipeline/reduce.py` | a randomized truncated SVD on Spark, of the inputs and of the Multiome genes |
 | `pipeline/fit.py` | one ridge fit for every target, chosen on the held-out day |
 | `pipeline/submit.py` | the test predictions, for exactly the rows that are scored |
 | `pipeline/report.py` | every step's numbers in `results.json`, and a short `summary.txt` |
