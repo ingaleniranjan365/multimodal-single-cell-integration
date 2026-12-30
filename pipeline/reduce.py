@@ -29,11 +29,14 @@ QR keeps the numbers in range between rounds, where scikit-learn uses LU; both s
 directions.
 
 Why not Spark's own RowMatrix.computeSVD: it runs ARPACK until the directions are accurate to
-1e-10, a tolerance that can't be changed from outside. On the CITEseq inputs it took 16 minutes,
-but on the Multiome inputs (161,877 cells by 228,942 columns) it had not finished after more than
-two hours on a 4-core Kaggle machine. Directions for a ridge fit don't need ten digits.
+1e-10, a tolerance that can't be changed from outside. On a 4-core Kaggle machine it took 16 minutes
+on the CITEseq inputs, and just over two hours (7,462 s) on the Multiome inputs (161,877 cells by
+228,942 columns). Directions for a ridge fit don't need ten digits.
 
     python pipeline/reduce.py --work work/sample --k-in 128 --k-out 64
+
+--parts is how many pieces the cached blocks are spread over, so how many cores share each pass: 8 suits one
+4-core machine; on a cluster, about twice its workers' cores.
 """
 import argparse
 import time
@@ -167,7 +170,8 @@ def main(a):
         cols_in = info["tasks"][task]["inputs"]
         cells = spark.read.parquet(f"{m}/{task}/cells.parquet")
         # inputs: training and test cells together
-        raw, blocks = blocks_of(spark, [f"{m}/{task}/train_inputs", f"{m}/{task}/test_inputs"], cols_in, f"{task} inputs")
+        raw, blocks = blocks_of(spark, [f"{m}/{task}/train_inputs", f"{m}/{task}/test_inputs"], cols_in, f"{task} inputs",
+                                parts=a.parts)
         rows, z, s, _, secs = randomized_svd(spark, blocks, cols_in, a.k_in, f"{task} inputs")
         raw.unpersist()
         as_rows(spark, rows, z, "x").write.mode("overwrite").parquet(f"{a.work}/reduced/{task}/inputs")
@@ -187,13 +191,14 @@ def main(a):
         done = []                                                  # what to free once the targets are written
         if task == "multi":
             fit_rows = cells.where("part = 'fit'").select("row")
-            fraw, fblocks = blocks_of(spark, [y_path], cols_out, f"{task} targets (fit days)", keep=fit_rows)
+            fraw, fblocks = blocks_of(spark, [y_path], cols_out, f"{task} targets (fit days)", keep=fit_rows,
+                                     parts=a.parts)
             _, _, fs, V, fsecs = randomized_svd(spark, fblocks, cols_out, a.k_out, f"{task} targets (fit days)")
             fraw.unpersist()
             spark.createDataFrame([(i, V[i].tolist()) for i in range(V.shape[0])], DENSE) \
                  .coalesce(1).write.mode("overwrite").parquet(f"{a.work}/reduced/{task}/target_directions")
             # every training cell's genes in those directions, the held-out day included
-            araw, ablocks = blocks_of(spark, [y_path], cols_out, f"{task} targets (all days)")
+            araw, ablocks = blocks_of(spark, [y_path], cols_out, f"{task} targets (all days)", parts=a.parts)
             bv = spark.sparkContext.broadcast(V)
             pairs = ablocks.flatMap(lambda b: zip(b[1].tolist(), (b[2] @ bv.value).tolist()))
             y = spark.createDataFrame(pairs, DENSE).withColumnRenamed("v", "y")
@@ -212,6 +217,7 @@ def main(a):
         for free in done:
             free()
         r["seconds"] = round(time.time() - t0, 1)
+        r["parts"] = a.parts
         report[task] = r
         log(f"{task}: inputs keep {r['inputs']['share_held_by_the_k_directions']:.1%} of the sum of squares; "
             f"first direction vs row size r={r['inputs']['first_direction_vs_row_size_correlation']}")
@@ -224,4 +230,5 @@ if __name__ == "__main__":
     p.add_argument("--work", default="work/full")
     p.add_argument("--k-in", type=int, default=128)
     p.add_argument("--k-out", type=int, default=64)
+    p.add_argument("--parts", type=int, default=8)
     main(p.parse_args())
