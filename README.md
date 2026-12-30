@@ -1,100 +1,183 @@
-# Predicting gene activity with Spark
+# multimodal-single-cell-integration
 
-Every cell in your body carries the same DNA, and the difference between a skin cell and a blood cell
-is which parts of it are in use. Two things can be measured in the same cell: which stretches of DNA
-are open (chromatin accessibility), and how active each gene is (gene expression). The first is the
-instruction that is reachable, the second is what the cell does with it.
+![The pipeline: the competition's files become sparse rows, Spark's truncated SVD brings them down to 128 numbers per cell, one ridge fit covers every target, and the submission has only the rows the competition scores](docs/pipeline.svg)
 
-[A Kaggle competition](https://www.kaggle.com/competitions/open-problems-multimodal) asked for the
-second from the first. Its multiome part has 105,942 cells, 228,942 places on the DNA, and 23,418
-genes. The cells come from four donors over ten days, and the test cells are from a later day than
-any of the training cells.
+**A Spark pipeline for a Kaggle single-cell competition, run on all of the data.** Every cell in the body carries
+the same DNA; what differs is which parts of it are open and which genes are active. The
+[Open Problems – Multimodal Single-Cell Integration](https://www.kaggle.com/competitions/open-problems-multimodal)
+competition measured several of these in the same cells and asked for one from another, in two tasks:
 
-Almost every entry solved it with scikit-learn on one machine. This one uses PySpark, so that the
-same code runs over far more data than the competition gave. That is the point of the project.
+- **CITEseq**: from a cell's RNA (how active each gene is), predict the surface proteins on that cell.
+- **Multiome**: from a cell's open DNA (which places on the DNA are reachable), predict its RNA.
 
-## What it does
+The files are 28.84 GB of compressed HDF5 and CSV. Almost every entry solved it with scikit-learn on one machine.
+This one uses PySpark, so the same steps run on a laptop, on one Kaggle machine in Spark's local mode, or on a
+cluster. It started as my 2023 attempt (that version is on `main`, as it was) and was finished in December 2026,
+with a like-for-like comparison against the standard scikit-learn solution.
 
-    HDF5 → sparse rows in parquet → truncated SVD → one ridge fit for all genes → score, submission
-     90 GB            prepare.py        reduce.py            fit.py              submit.py
+## Try it in a few minutes, with no download
 
-1. **prepare.py** reads the competition's HDF5 files in slices and writes one sparse vector per cell.
-   About 2% of the input values are not zero, so this alone shrinks the data by a lot.
-2. **reduce.py** runs Spark's own truncated SVD (`RowMatrix.computeSVD`) on both matrices: the inputs
-   become 128 numbers a cell, the targets 64. SVD never centres the data, so the sparsity survives.
-3. **fit.py** fits all genes in one go, through the normal equations. See below.
-4. **submit.py** turns the predicted directions back into 23,418 genes, scores them the way the
-   competition does, and writes the test predictions.
+The pipeline ships with a stand-in for the competition's data: the same files, the same HDF5 layout and the same
+kinds of values, only smaller, plus the real test values the competition never published, so a submission can be
+scored. Its numbers say nothing about cells; they show the code works end to end.
 
-## Run it
+```bash
+git clone -b finish-the-pipeline https://github.com/ingaleniranjan365/multimodal-single-cell-integration
+cd multimodal-single-cell-integration && pip install -r requirements.txt     # Python 3.11 or later, and Java for Spark
+./run_all.sh sample      # makes the stand-in, runs every step, scores the submission
+./run_all.sh standard    # the standard scikit-learn solution on the same stand-in, scored the same way
+```
 
-    pip install -r requirements.txt
-    ./run_all.sh sample          # a stand-in in the competition's own file layout, every step, then its score
-    ./run_all.sh standard        # the standard scikit-learn solution on the same stand-in, scored the same way
-    ./run_all.sh full DATA WORK  # the competition's files
+On a 2-core machine, both solutions score the same on the stand-in:
 
-The full data runs on Kaggle's own machines, in two notebooks: `notebooks/spark-pipeline.ipynb` (this pipeline, Spark
-in local mode) and `notebooks/standard-solution.ipynb` (TruncatedSVD and Ridge in scikit-learn). Their results will be
-written here when they finish.
+| | Held-out day, both tasks | CITEseq | Multiome | Test, both tasks | Time |
+|---|---|---|---|---|---|
+| Spark pipeline | 0.8846 | 0.9485 | 0.7908 | 0.8844 | 2 min 9 s |
+| Standard solution (scikit-learn) | 0.8843 | 0.9485 | 0.7901 | 0.8841 | 13 s |
+| The average training cell | | 0.1563 | 0.2185 | | |
 
-## The two things this version does differently
+Spark is slower on something this small: starting it and running many small distributed passes costs more than
+the arithmetic. It's built for data that doesn't fit one machine's memory.
 
-**All genes at once.** The first version of this project trained one linear regression per gene. It
-took a minute each, and there are 23,418 of them: about 16 days. The README said so, and that is why
-the project stopped.
+## On all of the data
 
-Fitting many targets on the same features has a closed form that does the work once:
+The full data runs on Kaggle's free machines, where the competition's files are already mounted, in two notebooks:
+
+| Notebook | What it runs |
+|---|---|
+| [`notebooks/spark-pipeline.ipynb`](notebooks/spark-pipeline.ipynb) | this pipeline, Spark in local mode, on one Kaggle CPU machine |
+| [`notebooks/standard-solution.ipynb`](notebooks/standard-solution.ipynb) | TruncatedSVD and Ridge in scikit-learn, the standard solution |
+
+Both are written as Python files (`notebooks/*.py`) and turned into notebooks with `notebooks/build.py`. The Spark
+notebook installs PySpark, fetches this branch and runs `./run_all.sh full`; it needs Internet on.
+
+With the files on your own machine instead: `./run_all.sh full path/to/files work/full`.
+
+## Results
+
+**Pending the full run.** The held-out day and Kaggle's late-submission scores for both notebooks go here, measured.
+
+## How it works
+
+**1. prepare.py: sparse rows.** The HDF5 files are dense blocks of float32. The biggest, the Multiome inputs, is
+105,942 cells by 228,942 places on the DNA: 97 GB as a dense matrix, almost all zeros. Each cell becomes one row
+that keeps only its non-zero values (their column numbers and values) in parquet. The files are read in slices of
+rows, several at a time in separate processes. No Spark here: it's reading and writing on one machine. It also
+writes, per task, each cell's day, donor and part (fit, held-out or test), and the task of every scored row.
+
+**2. reduce.py: Spark's truncated SVD.** Each task's inputs, training and test cells together, become 128 numbers
+per cell: the cell written in the 128 directions that hold the most of the inputs. For Multiome the 23,418 genes
+also become 64 numbers per cell, found from the training days only, so the held-out day stays honest. CITEseq's
+proteins are predicted as they are.
+
+- It uses `RowMatrix.computeSVD` from Spark's mllib. It finds the top directions with ARPACK: a few hundred passes
+  over the data, each one a distributed multiplication, without ever forming the huge matrix A'A.
+- SVD doesn't centre the data, so the zeros stay zeros. Centring would turn 228,942 columns of mostly zeros into
+  228,942 columns of means.
+- The rows are kept in the JVM's memory between passes. Without that, every pass would ship all the data from
+  Python to the JVM again.
+- Using the test cells' inputs here is allowed (they're given) and the standard solution does the same. No target
+  ever enters this step.
+
+**3. fit.py: one ridge fit for every target at once.** The 2023 version fitted one regression per gene: about a
+minute each, for 23,418 genes. Fitting many targets on the same inputs has a closed form that does the work once:
 
     W = (X'X + lambda I)^-1 X'Y
 
-X'X and X'Y are sums over the rows, so Spark adds them up partition by partition and the driver
-solves one small system. The data is read once, whatever the number of genes. On the real feature
-matrix (105,942 cells, 59 columns) one solve for all 23,418 genes took **5 seconds** on this machine.
+X'X and X'Y are sums over cells, so Spark adds them up partition by partition and numpy solves one small system:
+with 128 directions and an intercept, X'X is 129 x 129, whatever the number of targets. For each gene it gives the
+same answer as fitting that gene alone.
 
-It isn't a different model: for each gene it gives the same answer as fitting that gene alone. It is
-the same work in a shape that suits it.
+It tries lambda from 0.01 to 100,000,000 (widened if the best is at an edge), the first 16, 32, 64 or 128 input
+directions, and for Multiome the first 8, 16, 32 or 64 gene directions. Fewer directions cost nothing extra: their
+X'X is a corner of the same matrix. Every model is scored on the held-out day, the best is refitted on every
+training cell, and that model predicts the test.
 
-**A real truncated SVD.** The first version wrote its own PCA, batch by batch: 4,000 columns at a
-time, keep one direction of each batch, put them side by side. Its output is still in `data/pca/`, and
-it shows what goes wrong. Those 58 numbers are nearly the same number 58 times:
+**4. submit.py: only the rows that are scored.** `evaluation_ids.csv` lists every prediction the competition scores.
+Each test cell's numbers are computed once, and for Multiome a gene's prediction is that gene's direction times the
+cell's numbers, so the 23,418 genes of a cell are never all built. The file is sorted by row and written as one CSV.
 
-- the typical pair of columns has a correlation of 0.75,
-- one column can be predicted from the other 57 with an R² of 0.82,
-- the first direction of them holds 71% of everything, and it is the size of the row (correlation
-  0.999 with the sum of the row's absolute values).
+**5. report.py** gathers what every step measured into `results.json` and a few lines in `summary.txt`.
 
-That is one piece of information in 58 places. The README of that version said that Spark has no
-truncated SVD. It does: `RowMatrix.computeSVD`, in the older `mllib` API. With a `k` below a fifth of
-the number of columns it never forms the big matrix, so the 65,535-column limit of
-`computePrincipalComponents` doesn't apply either.
+## The split and the score
 
-## The score
+**The split.** The competition's test cells come from a
+[later point in the time course](https://openproblems.bio/events/2022-08_neurips) than any training cell. A random
+split would mix days and flatter the model, so for each task the latest training day is held out. The pipeline
+finds that day in `metadata.csv` and records it.
 
-The competition scores a Pearson correlation **per cell**, averaged over cells: for each cell, how
-well does the predicted pattern across its genes follow the real one? It ignores scale and offset, so
-a model that gets the shape right scores well even when every value is a little low. Plain squared
-error can look fine while this score is poor, which is why `submit.py` prints both this score and
-the score of simply predicting the average cell.
+**The score.** The competition's: for each cell, the Pearson correlation between the predicted and real values
+across that cell's targets, then the mean over cells. It ignores scale and offset, so a model that gets each cell's
+pattern right scores well even if every value is a little low. The leaderboard averages over every scored cell of
+both tasks, so the combined held-out score weighs each task by its number of scored test cells.
 
-## What is still open
+Scoring 23,418 genes per held-out cell for every model tried would be slow. The predictions are sums of orthonormal
+gene directions, so each of the four sums the correlation needs comes from 64 numbers per cell instead:
 
-- **The day gap.** The test cells are from a later day than the training cells. The competition's
-  better entries correct for that; this one doesn't.
-- **One linear step.** Ridge on SVD directions is the honest baseline. Gradient boosting or a small
-  network on the same features scores higher, and fits into `fit.py` as another step.
-- **Per-donor effects.** The metadata holds the donor and the day of each cell. Neither is used here.
+    sum(pred * real) = z . (V' real)      sum(pred^2) = z . z      sum(pred) = z . (V' 1)
+
+`fit.py` scores the model it keeps the long way too, gene by gene; on the stand-in the two agree to 9e-16.
+
+## The standard solution, and the comparison
+
+[`notebooks/standard-solution.ipynb`](notebooks/standard-solution.ipynb) is the approach most public notebooks
+started from: scikit-learn's `TruncatedSVD` and `Ridge`, following AmbrosM's public notebooks. It uses the same split, the
+same score (the same code as `pipeline/common.py`, which a test checks), the same numbers of directions and the same lambdas.
+What differs is the engine: one Python process with scikit-learn's randomized SVD, against Spark's ARPACK-based SVD
+spread over every core.
+
+**Pending the full run**: scores, times and memory for both, on all of the data.
+
+## What it has found so far
+
+- **The 2023 features were one number repeated.** The first version wrote its own PCA, batch by batch: 4,000
+  columns at a time, one direction from each batch, side by side. Its output is still in `data/pca/` (57 of the 58
+  batches can be read; one file is damaged), and the columns are nearly the same number 57 times: the typical pair
+  of columns has a correlation of 0.75, a column can be predicted from the others with an R² of 0.82 (median), the
+  first direction of them holds 71% of everything, and it correlates 0.9995 with the sum of each row's absolute
+  values. The 2023 README said Spark has no truncated SVD.
+  It does: `RowMatrix.computeSVD`.
+- **The scoring shortcut is exact.** On the stand-in it matches rebuilding every gene to 9e-16.
+- **On the full data**: pending.
+
+## Where it runs, and what it costs
+
+| | Machine | Cost |
+|---|---|---|
+| Stand-in | any laptop | nothing |
+| Full data | one Kaggle CPU notebook per solution | nothing: Kaggle's free compute |
+| Bigger than one machine | a Dataproc cluster, with [`dataproc.sh`](dataproc.sh) | not run yet |
+
+`dataproc.sh` runs the same Spark steps on a Google Cloud cluster that deletes itself (4 hours at most, 30 minutes
+idle). It hasn't been needed: the full data fits one Kaggle machine.
 
 ## The files
 
 | File | What it is |
-| --- | --- |
-| `pipeline/prepare.py` | HDF5 to sparse parquet, in slices |
-| `pipeline/reduce.py` | truncated SVD of both matrices |
-| `pipeline/fit.py` | one ridge fit for every gene |
-| `pipeline/submit.py` | genes back, the competition's score, the submission |
-| `pipeline/make_sample.py` | the stand-in dataset |
-| `pipeline/common.py` | the Spark session and the parquet layout |
-| `incremental_pca.py`, `predict_gene_expression.py` | the 2023 version, kept as it was |
-| `data/pca/` | its output, which the section above measures |
+|---|---|
+| `pipeline/prepare.py` | the competition's HDF5 and CSV to sparse parquet, in slices, in parallel |
+| `pipeline/reduce.py` | Spark's truncated SVD of the inputs, and of the Multiome genes |
+| `pipeline/fit.py` | one ridge fit for every target, chosen on the held-out day |
+| `pipeline/submit.py` | the test predictions, for exactly the rows that are scored |
+| `pipeline/report.py` | every step's numbers in `results.json`, and a short `summary.txt` |
+| `pipeline/common.py` | the Spark session, small files, the split, the score, ridge |
+| `pipeline/make_sample.py` | the stand-in, in the competition's layout |
+| `pipeline/score_submission.py` | scores a submission against the stand-in's real values |
+| `notebooks/` | the two Kaggle notebooks, and `build.py` that makes them from the `.py` files |
+| `run_all.sh` | every step: `sample`, `full` or `standard` |
+| `dataproc.sh` | the Spark steps on a Dataproc cluster |
+| `incremental_pca.py`, `predict_gene_expression.py`, `data/pca/` | the 2023 version and its output, kept as they were |
 
-MIT licensed. The data belongs to the competition, and is not in this repository.
+## Data and credit
+
+The data is the competition's: [Open Problems – Multimodal Single-Cell Integration](https://www.kaggle.com/competitions/open-problems-multimodal),
+under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It isn't in this repository because of its size.
+The standard solution follows AmbrosM's public notebooks:
+[MSCI EDA which makes sense](https://www.kaggle.com/code/ambrosm/msci-eda-which-makes-sense),
+[MSCI CITEseq Quickstart](https://www.kaggle.com/code/ambrosm/msci-citeseq-quickstart) and
+[MSCI Multiome Quickstart](https://www.kaggle.com/code/ambrosm/msci-multiome-quickstart).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

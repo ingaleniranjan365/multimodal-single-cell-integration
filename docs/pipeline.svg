@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">
+  <title>The pipeline: competition files, sparse rows, truncated SVD, one ridge fit for all targets, the submission</title>
+  <rect width="1000" height="470" fill="#ffffff"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5b6470"/></marker>
+  </defs>
+  <!-- column headings -->
+  <g fill="#1f2328" font-weight="600" font-size="15">
+    <text x="85" y="34" text-anchor="middle">The files</text>
+    <text x="290" y="34" text-anchor="middle">1  prepare</text>
+    <text x="500" y="34" text-anchor="middle">2  reduce</text>
+    <text x="710" y="34" text-anchor="middle">3  fit</text>
+    <text x="910" y="34" text-anchor="middle">4  submit</text>
+  </g>
+  <g fill="#5b6470" font-size="12.5">
+    <text x="290" y="52" text-anchor="middle">one machine, no Spark</text>
+    <text x="500" y="52" text-anchor="middle">Spark</text>
+    <text x="710" y="52" text-anchor="middle">Spark sums, numpy solves</text>
+    <text x="910" y="52" text-anchor="middle">Spark</text>
+  </g>
+  <!-- CITEseq lane -->
+  <text x="20" y="92" fill="#0b5cad" font-weight="600">CITEseq: a cell's RNA, predict its surface proteins</text>
+  <rect x="20" y="104" width="130" height="92" rx="6" fill="#eef5fc" stroke="#0b5cad"/>
+  <text x="85" y="132" text-anchor="middle">RNA per cell</text>
+  <text x="85" y="152" text-anchor="middle" fill="#5b6470" font-size="12.5">genes, dense HDF5</text>
+  <text x="85" y="176" text-anchor="middle">proteins per cell</text>
+  <rect x="215" y="104" width="150" height="92" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="290" y="134" text-anchor="middle">sparse rows</text>
+  <text x="290" y="154" text-anchor="middle" fill="#5b6470" font-size="12.5">only the non-zero values,</text>
+  <text x="290" y="172" text-anchor="middle" fill="#5b6470" font-size="12.5">in parquet</text>
+  <rect x="425" y="104" width="150" height="92" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="500" y="134" text-anchor="middle">inputs: 128 numbers</text>
+  <text x="500" y="154" text-anchor="middle" fill="#5b6470" font-size="12.5">truncated SVD of</text>
+  <text x="500" y="172" text-anchor="middle" fill="#5b6470" font-size="12.5">train and test inputs</text>
+  <rect x="635" y="104" width="150" height="92" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="710" y="134" text-anchor="middle">ridge, all proteins</text>
+  <text x="710" y="154" text-anchor="middle" fill="#5b6470" font-size="12.5">at once, chosen on</text>
+  <text x="710" y="172" text-anchor="middle" fill="#5b6470" font-size="12.5">the held-out day</text>
+  <!-- Multiome lane -->
+  <text x="20" y="242" fill="#8a4b08" font-weight="600">Multiome: a cell's open DNA, predict its RNA</text>
+  <rect x="20" y="254" width="130" height="112" rx="6" fill="#fdf3e7" stroke="#8a4b08"/>
+  <text x="85" y="282" text-anchor="middle">open DNA per cell</text>
+  <text x="85" y="301" text-anchor="middle" fill="#5b6470" font-size="12.5">228,942 places,</text>
+  <text x="85" y="318" text-anchor="middle" fill="#5b6470" font-size="12.5">mostly zeros</text>
+  <text x="85" y="346" text-anchor="middle">23,418 genes</text>
+  <rect x="215" y="254" width="150" height="112" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="290" y="292" text-anchor="middle">sparse rows</text>
+  <text x="290" y="312" text-anchor="middle" fill="#5b6470" font-size="12.5">97 GB as a dense matrix;</text>
+  <text x="290" y="330" text-anchor="middle" fill="#5b6470" font-size="12.5">only the non-zeros kept</text>
+  <rect x="425" y="254" width="150" height="112" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="500" y="284" text-anchor="middle">inputs: 128 numbers</text>
+  <text x="500" y="304" text-anchor="middle">genes: 64 numbers</text>
+  <text x="500" y="326" text-anchor="middle" fill="#5b6470" font-size="12.5">gene directions from</text>
+  <text x="500" y="344" text-anchor="middle" fill="#5b6470" font-size="12.5">the training days only</text>
+  <rect x="635" y="254" width="150" height="112" rx="6" fill="#ffffff" stroke="#5b6470"/>
+  <text x="710" y="288" text-anchor="middle">ridge, all gene</text>
+  <text x="710" y="306" text-anchor="middle">numbers at once</text>
+  <text x="710" y="328" text-anchor="middle" fill="#5b6470" font-size="12.5">genes rebuilt from</text>
+  <text x="710" y="346" text-anchor="middle" fill="#5b6470" font-size="12.5">those numbers</text>
+  <!-- submit box spanning both lanes -->
+  <rect x="845" y="104" width="135" height="262" rx="6" fill="#f3f4f6" stroke="#5b6470"/>
+  <text x="912" y="210" text-anchor="middle">only the rows</text>
+  <text x="912" y="230" text-anchor="middle">evaluation_ids</text>
+  <text x="912" y="250" text-anchor="middle">asks for,</text>
+  <text x="912" y="270" text-anchor="middle">one CSV</text>
+  <!-- arrows -->
+  <g stroke="#5b6470" stroke-width="1.6" fill="none" marker-end="url(#a)">
+    <path d="M150,150 L213,150"/><path d="M365,150 L423,150"/><path d="M575,150 L633,150"/><path d="M785,150 L843,150"/>
+    <path d="M150,310 L213,310"/><path d="M365,310 L423,310"/><path d="M575,310 L633,310"/><path d="M785,310 L843,310"/>
+  </g>
+  <!-- the split -->
+  <rect x="20" y="398" width="960" height="54" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="36" y="421" fill="#1f2328" font-weight="600">The split</text>
+  <text x="120" y="421" fill="#1f2328">The test cells come from a later day than any training cell, so the latest training day of each task is held out:</text>
+  <text x="120" y="440" fill="#1f2328">models are compared on it with the competition's score, the best is refitted on every training cell, then the test is predicted.</text>
+</svg>

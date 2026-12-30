@@ -18,7 +18,7 @@
 # task's training data is held out to choose the model.
 #
 # **The score.** The competition's: per cell, the Pearson correlation between predicted and real values, averaged
-# over cells. The split and the score below are copied word for word from the Spark pipeline's `common.py`.
+# over cells. The split and the score below are the same code as the Spark pipeline's `common.py`.
 #
 # **Credit.** Reading the files in slices, `TruncatedSVD` on the inputs and the targets, and `Ridge` follow
 # AmbrosM's public notebooks: [MSCI EDA which makes sense](https://www.kaggle.com/code/ambrosm/msci-eda-which-makes-sense),

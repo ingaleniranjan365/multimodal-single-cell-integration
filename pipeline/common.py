@@ -1,6 +1,6 @@
 """What every step shares: the Spark session, small files, the split and the score.
 
-The split and the score are written once, here, and copied word for word into the standard
+The split and the score are written once, here, and copied into the standard
 solution notebook, so that both solutions are judged the same way.
 """
 import json
